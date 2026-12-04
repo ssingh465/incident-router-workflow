@@ -1,0 +1,8 @@
+.env
+n8n_data/
+node_modules/
+.tmp/
+.superpowers/
+nagp-incident-router-agent-*.json
+*-service-account*.json
+docs/superpowers/

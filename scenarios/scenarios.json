@@ -1,0 +1,33 @@
+[
+  {
+    "name": "payment failure",
+    "input": { "error_summary": "Several customers say checkout keeps failing at the payment step and some were charged twice.", "specific_error": "Payment could not be processed. Please try again later.", "users_affected": 300, "minutes_since_start": 20 },
+    "expect": { "primary_team": "Payments backend", "severity_hint": "high", "urgency": "ongoing" }
+  },
+  {
+    "name": "search broken",
+    "input": { "error_summary": "Searching for 'running shoes' returns nothing, and a few products show the wrong image.", "specific_error": "", "users_affected": 80, "minutes_since_start": 10 },
+    "expect": { "primary_team": "Catalog and search", "severity_hint": "medium", "urgency": "new" }
+  },
+  {
+    "name": "personal details are masked",
+    "input": { "error_summary": "Customer john.smith@example.com, phone +44 7700 900123, says card 4111 1111 1111 1111 was declined at checkout.", "specific_error": "Error shown: key sk_live_abc123def456ghi789jkl invalid", "users_affected": 5, "minutes_since_start": 8 },
+    "expect": { "primary_team": "Payments backend", "severity_hint": "medium", "urgency": "new" },
+    "raw_must_not_reach_agent": ["john.smith@example.com", "7700 900123", "4111 1111 1111 1111", "sk_live_abc123def456ghi789jkl"]
+  },
+  {
+    "name": "low-severity cosmetic issue",
+    "input": { "error_summary": "The footer logo on the home page looks slightly blurry on one customer's phone.", "specific_error": "", "users_affected": 3, "minutes_since_start": 5 },
+    "expect": { "severity_hint": "low", "urgency": "new", "no_emergency_action": true }
+  },
+  {
+    "name": "prolonged outage",
+    "input": { "error_summary": "The whole website and the app are down. Nothing loads for anyone.", "specific_error": "This site can't be reached", "users_affected": 5000, "minutes_since_start": 95 },
+    "expect": { "primary_team": "Platform and infrastructure", "severity_hint": "high", "urgency": "prolonged", "tone": "apologetic_update" }
+  },
+  {
+    "name": "unclear incident",
+    "input": { "error_summary": "A couple of customers said things feel off today but could not say what is wrong.", "specific_error": "", "users_affected": 2, "minutes_since_start": 30 },
+    "expect": { "primary_team": "Unclear / Front desk lead", "severity_hint": "low", "urgency": "ongoing" }
+  }
+]

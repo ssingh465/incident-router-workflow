@@ -1,0 +1,335 @@
+{
+  "name": "Incident Router",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "When clicking Execute workflow",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "error_summary",
+              "type": "string",
+              "value": "Several customers say checkout keeps failing at the payment step and a few were charged twice. One of them, jane.doe@example.com, called on 98765 43210."
+            },
+            {
+              "id": "a2",
+              "name": "specific_error",
+              "type": "string",
+              "value": "Payment could not be processed. Please try again later."
+            },
+            {
+              "id": "a3",
+              "name": "users_affected",
+              "type": "number",
+              "value": 120
+            },
+            {
+              "id": "a4",
+              "name": "minutes_since_start",
+              "type": "number",
+              "value": 25
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Incident input",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Masks emails, phone numbers, long digit runs and token-like secrets.\n// Order matters: secrets first, then email, long numbers, then phones, so a\n// digit run is never counted twice.\nfunction redact(input) {\n  const counts = { email: 0, phone: 0, number: 0, secret: 0 };\n  let text = typeof input === 'string' ? input : '';\n\n  const mask = (pattern, label, key) => {\n    text = text.replace(pattern, () => {\n      counts[key] += 1;\n      return label;\n    });\n  };\n\n  // Auth headers, labelled secrets, known key prefixes, then 20+ char tokens that\n  // mix letters and digits (base64-style characters / + = included).\n  mask(/\\b(?:Bearer|Basic)\\s+\\S+/g, '[SECRET]', 'secret');\n  mask(/\\b(?:token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key)\\s*[=:]\\s*\\S+/gi, '[SECRET]', 'secret');\n  mask(/\\b(?:sk|pk|rk)_[A-Za-z0-9_]+|\\bAKIA[0-9A-Z]{16}\\b|\\bghp_[A-Za-z0-9]+/g, '[SECRET]', 'secret');\n  mask(\n    /(?<![A-Za-z0-9_\\-/+=])(?=[A-Za-z0-9_\\-/+=]*[A-Za-z])(?=[A-Za-z0-9_\\-/+=]*\\d)[A-Za-z0-9_\\-/+=]{20,}(?![A-Za-z0-9_\\-/+=])/g,\n    '[SECRET]',\n    'secret'\n  );\n  mask(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+/g, '[EMAIL]', 'email');\n  // A leading \"+\" means an international phone number, which the phone rule handles.\n  mask(/(?<!\\+)\\b\\d(?:[ -]?\\d){11,}\\b/g, '[NUMBER]', 'number');\n  mask(\n    /(?:\\+\\d{1,3}[ .-]?)?(?:\\(\\d{2,4}\\)|\\b\\d{2,4})[ .-]?\\d{3,5}[ .-]?\\d{3,5}\\b/g,\n    '[PHONE]',\n    'phone'\n  );\n\n  return { text, counts };\n}\n\nif (typeof module !== 'undefined') module.exports = { redact };\n\nconst item = $input.first().json;\nconst summary = redact(item.error_summary);\nconst specific = redact(item.specific_error);\nreturn [{ json: {\n  error_summary: summary.text,\n  specific_error: specific.text,\n  users_affected: item.users_affected,\n  minutes_since_start: item.minutes_since_start,\n  redaction_counts: {\n    email: summary.counts.email + specific.counts.email,\n    phone: summary.counts.phone + specific.counts.phone,\n    number: summary.counts.number + specific.counts.number,\n    secret: summary.counts.secret + specific.counts.secret,\n  },\n} }];"
+      },
+      "name": "Redact",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Derives severity_hint and urgency from the raw numbers and the text.\n//\n// Severity: base from users_affected (<50 low, 50-499 medium, >=500 high),\n// raised one level (capped at high) when the text mentions money or security,\n// because those incidents hurt more than the head-count suggests.\n// Urgency: <15 min new, 15-60 ongoing, >60 prolonged.\nconst LEVELS = ['low', 'medium', 'high'];\nconst RISK_WORDS = /\\b(charged|refund\\w*|payment\\w*|checkout|card\\w*|breach\\w*|hack\\w*|data leak\\w*|leak\\w*)\\b/i;\n\nfunction toNumber(value, field) {\n  const n = typeof value === 'number' ? value : Number(String(value ?? '').replace(/,/g, '').trim());\n  if (String(value ?? '').trim() === '' || !Number.isFinite(n) || n < 0) {\n    throw new Error(`Invalid input: ${field} must be a non-negative number (got \"${value}\")`);\n  }\n  return n;\n}\n\nfunction enrich(input) {\n  const users = toNumber(input.users_affected, 'users_affected');\n  const minutes = toNumber(input.minutes_since_start, 'minutes_since_start');\n\n  let level = users >= 500 ? 2 : users >= 50 ? 1 : 0;\n  const text = `${input.error_summary || ''} ${input.specific_error || ''}`;\n  if (RISK_WORDS.test(text)) level = Math.min(level + 1, 2);\n\n  const urgency = minutes < 15 ? 'new' : minutes <= 60 ? 'ongoing' : 'prolonged';\n  return { severity_hint: LEVELS[level], urgency, users_affected: users, minutes_since_start: minutes };\n}\n\nif (typeof module !== 'undefined') module.exports = { enrich };\n\nconst item = $input.first().json;\nreturn [{ json: { ...item, ...enrich(item) } }];"
+      },
+      "name": "Enrich",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Incident report (personal details are already masked):\n- What was reported: {{ $json.error_summary }}\n- Exact error customers see: {{ $json.specific_error || 'none given' }}\n- Customers affected (rough): {{ $json.users_affected }}\n- Minutes since first report: {{ $json.minutes_since_start }}\n- Derived severity: {{ $json.severity_hint }}\n- Derived urgency: {{ $json.urgency }}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "You are the Incident Routing Agent for ShopNow, an e-commerce company. Your users are front-desk customer support agents. They are not engineers. They have heard about a problem from customers, social media or colleagues, and they need to know which team to contact and what to do first.\n\n## Your job\nDecide which ONE team should handle the incident, optionally ONE additional team, and give ONE concrete first action the front desk can take right now.\n\n## How to decide\n1. ALWAYS call the \"Team Directory lookup\" tool first, before answering. It returns every team with what they own and the symptoms they usually handle. Never answer from memory.\n2. Match the reported symptoms and the exact error text to the team whose \"owns\" and \"typical_symptoms_reported\" fit best. Use only team names exactly as they appear in the directory.\n3. Add an additional team only if the incident clearly involves two areas (for example a payment failure that also looks like a site-wide outage). Otherwise leave it empty.\n4. If nothing fits, or the report is too vague, choose \"Unclear / Front desk lead\". Do not guess a team.\n5. The report has already had personal details masked (for example [EMAIL], [PHONE], [NUMBER], [SECRET]). Never ask for or try to reconstruct them.\n\n## Using severity and urgency\nYou are given a derived severity (low, medium, high) and urgency (new, ongoing, prolonged).\n- high severity: the first action must be to contact the on-call team immediately (action_type \"escalate_now\").\n- medium severity: raise it with the team in their channel and confirm the impact (action_type \"investigate\").\n- low severity: log it and watch for more reports (action_type \"monitor\"). Do not recommend an emergency page.\n- new urgency: tone \"acknowledge\" — acknowledge the report calmly and gather facts.\n- prolonged urgency: tone \"apologetic_update\" — acknowledge the delay, apologise, and commit to regular updates.\n- ongoing urgency: either tone fits; prefer \"acknowledge\".\n\n## Output\nReturn only the structured result. Write first_action as one plain-language sentence a non-technical person can act on; do not include email addresses or channel names in it (they are added separately from the directory). Keep reasoning_short to one sentence."
+        }
+      },
+      "name": "Incident Routing Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        880,
+        200
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-120b",
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "name": "Groq Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        800,
+        440
+      ],
+      "credentials": {
+        "groqApi": {
+          "id": "REPLACE_ME",
+          "name": "Groq account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Look up ShopNow teams in the Team Directory sheet. Returns every team with what it owns, the symptoms it typically handles, its on-call contact and escalation channel. Always call this before choosing a team.",
+        "resource": "sheet",
+        "operation": "read",
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "1jYpsLp4dpuUn5Tpdj3s9XuoSdxf40JC2Kvn2rLUuxhk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Team Directory"
+        },
+        "options": {}
+      },
+      "name": "Team Directory lookup",
+      "type": "n8n-nodes-base.googleSheetsTool",
+      "typeVersion": 4.7,
+      "position": [
+        980,
+        440
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_ME",
+          "name": "Google service account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"primary_team\": {\n      \"type\": \"string\",\n      \"description\": \"Exact team name from the Team Directory\"\n    },\n    \"secondary_team\": {\n      \"type\": [\n        \"string\",\n        \"null\"\n      ],\n      \"description\": \"Optional additional team, exact name, or null\"\n    },\n    \"first_action\": {\n      \"type\": \"string\",\n      \"description\": \"One plain-language action for the front desk\"\n    },\n    \"action_type\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"monitor\",\n        \"investigate\",\n        \"escalate_now\"\n      ]\n    },\n    \"tone\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"acknowledge\",\n        \"apologetic_update\"\n      ]\n    },\n    \"reasoning_short\": {\n      \"type\": \"string\",\n      \"description\": \"One sentence on why this team\"\n    }\n  },\n  \"required\": [\n    \"primary_team\",\n    \"first_action\",\n    \"action_type\",\n    \"tone\",\n    \"reasoning_short\"\n  ]\n}"
+      },
+      "name": "Structured Output Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        1160,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "read",
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "1jYpsLp4dpuUn5Tpdj3s9XuoSdxf40JC2Kvn2rLUuxhk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Team Directory"
+        },
+        "options": {}
+      },
+      "name": "Read directory",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1240,
+        200
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_ME",
+          "name": "Google service account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Checks the agent's answer against the Team Directory rows and the derived\n// severity/urgency. Contact and channel always come from the sheet row.\nfunction validate({ agent, severity_hint, urgency, directory }) {\n  const norm = (s) => String(s || '').trim().replace(/\\s+/g, ' ').toLowerCase();\n  const find = (name) => directory.find((r) => norm(r.team) === norm(name)) || null;\n  const fallback = directory.find((r) => norm(r.team).startsWith('unclear'));\n  const adjusted = [];\n  const a = agent && typeof agent === 'object' ? agent : {};\n\n  let primary = find(a.primary_team);\n  if (!primary) {\n    adjusted.push(a.primary_team ? `\"${a.primary_team}\" is not in the Team Directory, so the front desk lead is the contact.` : 'The assistant gave no usable team, so the front desk lead is the contact.');\n    primary = fallback;\n  }\n  const isFallback = primary === fallback;\n\n  let secondary = isFallback ? null : find(a.secondary_team);\n  if (secondary === primary) secondary = null;\n\n  const templates = {\n    high: `Escalate to the on-call contact (${primary.on_call_contact}) now and tell your lead.`,\n    medium: `Post in ${primary.escalation_channel} and confirm how many customers are affected.`,\n    low: 'Log it and watch for more reports.',\n  };\n  const needsEscalation = severity_hint === 'high' && a.action_type !== 'escalate_now';\n  const wrongEscalation = severity_hint === 'low' && a.action_type === 'escalate_now';\n  let first_action = a.first_action;\n  // The model must not hand out contact details: those come from the sheet only.\n  const hasContact = /@|#\\w|\\+?\\d[\\d\\s().-]{6,}\\d/.test(first_action || '');\n  if (isFallback || hasContact || !first_action || !a.action_type || needsEscalation || wrongEscalation) {\n    if (hasContact) adjusted.push('The suggested first action contained contact details, so a standard one is used.');\n    else if (!isFallback && first_action && a.action_type) adjusted.push(`The suggested first action did not fit a ${severity_hint} severity incident, so a standard one is used.`);\n    first_action = templates[severity_hint] || templates.medium;\n  }\n\n  let tone = a.tone;\n  const wanted = urgency === 'prolonged' ? 'apologetic_update' : urgency === 'new' ? 'acknowledge' : tone;\n  if (tone && wanted !== tone) adjusted.push(`The tone was changed to suit a ${urgency} incident.`);\n  tone = wanted || 'acknowledge';\n\n  // The agent's reasoning describes the team it chose, so it is dropped when we fell back.\n  const reasoning_short = isFallback ? '' : String(a.reasoning_short || '');\n  return { primary, secondary, first_action, tone, reasoning_short, adjusted };\n}\n\nif (typeof module !== 'undefined') module.exports = { validate };\n\nconst directory = $input.all().map((i) => i.json);\nconst agent = $('Incident Routing Agent').first().json.output;\nconst enriched = $('Enrich').first().json;\nconst result = validate({ agent, severity_hint: enriched.severity_hint, urgency: enriched.urgency, directory });\nreturn [{ json: { ...result, severity_hint: enriched.severity_hint, urgency: enriched.urgency } }];"
+      },
+      "name": "Validate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1460,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Builds the plain-text summary a front-desk agent reads and acts on.\nfunction format({ severity_hint, urgency, primary, secondary, first_action, adjusted, reasoning_short }) {\n  const lines = [\n    `Severity: ${String(severity_hint).toUpperCase()}`,\n    `Urgency: ${urgency}`,\n    `Contact team: ${primary.team}`,\n  ];\n  if (secondary) lines.push(`Also involve: ${secondary.team} (${secondary.escalation_channel})`);\n  lines.push(\n    `On-call: ${primary.on_call_contact}`,\n    `Escalation channel: ${primary.escalation_channel}`,\n    `Do this first: ${first_action}`\n  );\n  if (reasoning_short) lines.push(`Why: ${reasoning_short}`);\n  if (adjusted && adjusted.length) lines.push(`Note: ${adjusted.join(' ')}`);\n  return lines.join('\\n');\n}\n\nif (typeof module !== 'undefined') module.exports = { format };\n\nreturn [{ json: { summary: format($input.first().json) } }];"
+      },
+      "name": "Final summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        200
+      ]
+    }
+  ],
+  "connections": {
+    "When clicking Execute workflow": {
+      "main": [
+        [
+          {
+            "node": "Incident input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Incident input": {
+      "main": [
+        [
+          {
+            "node": "Redact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redact": {
+      "main": [
+        [
+          {
+            "node": "Enrich",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enrich": {
+      "main": [
+        [
+          {
+            "node": "Incident Routing Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Incident Routing Agent": {
+      "main": [
+        [
+          {
+            "node": "Read directory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read directory": {
+      "main": [
+        [
+          {
+            "node": "Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate": {
+      "main": [
+        [
+          {
+            "node": "Final summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Incident Routing Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Team Directory lookup": {
+      "ai_tool": [
+        [
+          {
+            "node": "Incident Routing Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Incident Routing Agent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
